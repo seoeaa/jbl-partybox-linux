@@ -1,4 +1,4 @@
-"""Подтверждённые команды JBL PartyBox 710; без прошивки и power-команд."""
+"""Подтверждённые команды JBL PartyBox 710; без прошивки и команды выключения."""
 from __future__ import annotations
 
 import time
@@ -54,6 +54,35 @@ class PartyBox:
             raise
         return self.snapshot()
 
+    def wake(self):
+        """Экспериментальное BLE-пробуждение710; без неподтверждённых power-команд."""
+        try:
+            # Как в официальном клиенте для 710: новый BLE-сеанс, затем чтение.
+            # Закрываем только собственный FD, не BlueZ и не аудиопрофиль.
+            self.close()
+            self.transport.connect()
+            self._collect(1.8)
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                self.pages.clear()
+                self.bass = None
+                try:
+                    for command in (0x11, 0x31, 0x41, 0x61):
+                        self._query(command, timeout=min(3, deadline - time.monotonic()))
+                    state = self.snapshot()
+                    if state['product_id'] != '1f61':
+                        raise ProtocolError('Устройство не подтвердило модель PartyBox 710 (1F61)')
+                    if state['volume'] is not None and 0 <= state['volume'] <= 32:
+                        return state
+                except TimeoutError:
+                    pass  # До загрузки MCU повторяются только запросы чтения.
+                if time.monotonic() < deadline:
+                    self._collect(min(.25, deadline - time.monotonic()))
+            raise ProtocolError('Колонка не подтвердила готовность. Проверь питание, Bluetooth ПК и отключи Bluetooth телефона, если он удерживает BLE-канал')
+        except BaseException:
+            self.close()
+            raise
+
     def close(self):
         self.transport.close()
         self.pages.clear()
@@ -105,9 +134,11 @@ class PartyBox:
             except TimeoutError:
                 break
 
-    def _query(self, command):
+    def _query(self, command, timeout=3):
+        if timeout <= 0:
+            raise TimeoutError('Истекло время чтения состояния JBL')
         self._send(command)
-        end = time.monotonic() + 3
+        end = time.monotonic() + timeout
         while time.monotonic() < end:
             op, _ = self._next_frame(end - time.monotonic())
             if op == command + 1:

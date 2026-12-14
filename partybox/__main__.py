@@ -19,15 +19,17 @@ def discover():
 def main():
     parser = argparse.ArgumentParser(description='JBL PartyBox 710 для Linux')
     parser.add_argument('--address', help='Bluetooth MAC-адрес своей PartyBox 710')
-    parser.add_argument('--read-state', action='store_true', help='Только прочитать состояние, без GUI')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--read-state', action='store_true', help='Только прочитать состояние, без GUI')
+    mode.add_argument('--wake', action='store_true', help='Экспериментальное BLE-пробуждение, пока не подтверждено на 710; без GUI')
     args = parser.parse_args()
     address = args.address or discover()
-    if args.read_state:
+    if args.read_state or args.wake:
         if not address:
             parser.error('Сопряжённая PartyBox 710 не найдена; укажи --address')
         device = PartyBox(address)
         try:
-            print(json.dumps(device.connect(), ensure_ascii=False, indent=2))
+            print(json.dumps(device.wake() if args.wake else device.connect(), ensure_ascii=False, indent=2))
         finally:
             device.close()
     else:

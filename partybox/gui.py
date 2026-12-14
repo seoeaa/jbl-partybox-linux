@@ -87,6 +87,10 @@ class PartyBoxWindow(Adw.ApplicationWindow):
         self.connect_button.add_css_class('suggested-action')
         self.connect_button.connect('clicked', self._on_connect)
         row.add_suffix(self.connect_button)
+        self.wake_button = Gtk.Button(label='Разбудить', valign=Gtk.Align.CENTER)
+        self.wake_button.set_tooltip_text('Экспериментальная функция: пробуждение 710 ещё не подтверждено. Колонка должна оставаться в розетке; телефон может удерживать BLE-канал.')
+        self.wake_button.connect('clicked', lambda *_: self._submit('wake'))
+        row.add_suffix(self.wake_button)
         overview.add(row)
         address_row = Adw.EntryRow(title='Bluetooth-адрес')
         address_row.set_text(self.address)
@@ -212,15 +216,22 @@ class PartyBoxWindow(Adw.ApplicationWindow):
     def _submit(self, method, *args):
         if self.busy or self.stopping.is_set():
             return
-        if method not in ('connect', 'disconnect', 'audio_status', 'route_audio') and not self.connected:
+        if method not in ('connect', 'disconnect', 'wake', 'audio_status', 'route_audio') and not self.connected:
             return
         if method in ('audio_status', 'route_audio') and not self.address:
             self._set_audio('Укажи MAC-адрес PartyBox 710 для проверки аудио.', error=True)
             return
+        if method == 'wake':
+            if not self.address:
+                self._set_status('Укажи адрес своей PartyBox 710 для пробуждения.', error=True)
+                return
+            args = (self.address,)
         if method in ('audio_status', 'route_audio') and not args:
             args = (self.address,)
         self.busy = True
-        if method == 'connect':
+        if method == 'wake':
+            self._set_status('Пробуждаю колонку и проверяю готовность…')
+        elif method == 'connect':
             self._set_status('Подключение и чтение состояния…')
         elif method in ('route_audio', 'audio_status'):
             self._set_audio('Проверяю звуковые выходы…')
@@ -238,11 +249,13 @@ class PartyBoxWindow(Adw.ApplicationWindow):
                 except queue.Empty:
                     continue
                 try:
-                    if method == 'connect':
-                        if device:
+                    if method in ('connect', 'wake'):
+                        if device and (method == 'connect' or device.address != args[0]):
                             device.close()
-                        device = PartyBox(args[0])
-                        result = device.connect()
+                            device = None
+                        if device is None:
+                            device = PartyBox(args[0])
+                        result = device.wake() if method == 'wake' else device.connect()
                     elif method == 'disconnect':
                         if device:
                             device.close()
@@ -309,9 +322,9 @@ class PartyBoxWindow(Adw.ApplicationWindow):
                 self.connected = True
                 self.state = result
                 self._render(result)
-                self._set_status('Подключено · состояние прочитано' if method in ('connect', 'refresh') else 'Изменение подтверждено ответом и чтением')
+                self._set_status('Колонка готова · состояние прочитано' if method == 'wake' else 'Подключено · состояние прочитано' if method in ('connect', 'refresh') else 'Изменение подтверждено ответом и чтением')
                 self._append_log(json.dumps(result, ensure_ascii=False, indent=2))
-                if method == 'refresh':
+                if method in ('refresh', 'wake'):
                     GLib.idle_add(lambda: self._submit('audio_status') or GLib.SOURCE_REMOVE)
             self._set_controls()
         return GLib.SOURCE_REMOVE
@@ -335,6 +348,7 @@ class PartyBoxWindow(Adw.ApplicationWindow):
         self.connect_button.set_sensitive(not self.busy)
         self.connect_button.set_label('Отключить управление' if self.connected else 'Подключиться')
         self.address_entry.set_sensitive(not self.connected and not self.busy)
+        self.wake_button.set_sensitive(bool(self.address) and not self.busy)
         self.audio_button.set_sensitive(bool(self.address) and not self.busy)
         self.audio_refresh_button.set_sensitive(bool(self.address) and not self.busy)
         self._updating_controls = True
