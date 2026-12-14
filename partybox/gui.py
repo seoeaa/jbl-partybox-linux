@@ -255,7 +255,11 @@ class PartyBoxWindow(Adw.ApplicationWindow):
                             device = None
                         if device is None:
                             device = PartyBox(args[0])
-                        result = device.wake() if method == 'wake' else device.connect()
+                        result = (
+                            device.wake(cancel_event=self.stopping)
+                            if method == 'wake'
+                            else device.connect(cancel_event=self.stopping)
+                        )
                     elif method == 'disconnect':
                         if device:
                             device.close()
@@ -324,7 +328,7 @@ class PartyBoxWindow(Adw.ApplicationWindow):
                 self._render(result)
                 self._set_status('Колонка готова · состояние прочитано' if method == 'wake' else 'Подключено · состояние прочитано' if method in ('connect', 'refresh') else 'Изменение подтверждено ответом и чтением')
                 self._append_log(json.dumps(result, ensure_ascii=False, indent=2))
-                if method in ('refresh', 'wake'):
+                if method in ('refresh', 'wake') or (method == 'connect' and not self.audio_available):
                     GLib.idle_add(lambda: self._submit('audio_status') or GLib.SOURCE_REMOVE)
             self._set_controls()
         return GLib.SOURCE_REMOVE

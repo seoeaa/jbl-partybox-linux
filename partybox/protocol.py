@@ -7,6 +7,7 @@ from .transport import ATTTransport
 
 PATTERNS = {0: 'Выключено', 1: 'Rock', 4: 'Flow', 5: 'Ripple', 6: 'Cross', 7: 'Flash'}
 ZONES = {0x38: 'Кольца динамиков', 0x39: 'Боковая подсветка', 0x40: 'Световые полосы'}
+_READ_COMMANDS = (0x11, 0x31, 0x41, 0x61)
 
 
 class ProtocolError(RuntimeError):
@@ -41,12 +42,28 @@ class PartyBox:
         self._buffer = bytearray()
         self._frames = deque()
 
-    def connect(self):
+    def connect(self, timeout: float = 15.0, cancel_event=None):
         try:
             self.transport.connect()
+            deadline = time.monotonic() + max(float(timeout), 3.0)
             # Начальные уведомления одновременно прогревают control-канал.
-            self._collect(1.8)
-            self.refresh()
+            self._collect(min(1.8, max(0.0, deadline - time.monotonic())))
+            reconnected = False
+            while True:
+                try:
+                    self._query_all(deadline, cancel_event=cancel_event)
+                    break
+                except ConnectionError:
+                    if reconnected or (cancel_event is not None and cancel_event.is_set()):
+                        raise
+                    if deadline - time.monotonic() <= 3.0:
+                        raise
+                    # При завершении пробуждения/подключения колонка может разово закрыть ATT-сокет.
+                    reconnected = True
+                    self.close()
+                    time.sleep(0.5)
+                    self.transport.connect()
+                    self._collect(min(1.0, max(0.0, deadline - time.monotonic())))
             if self.pages.get(0x12, {}).get(0x31) != b'\x1f\x61':
                 raise ProtocolError('Устройство не подтвердило модель PartyBox 710 (1F61)')
         except BaseException:
@@ -54,7 +71,7 @@ class PartyBox:
             raise
         return self.snapshot()
 
-    def wake(self):
+    def wake(self, cancel_event=None):
         """Экспериментальное BLE-пробуждение710; без неподтверждённых power-команд."""
         try:
             # Как в официальном клиенте для 710: новый BLE-сеанс, затем чтение.
@@ -64,10 +81,12 @@ class PartyBox:
             self._collect(1.8)
             deadline = time.monotonic() + 12
             while time.monotonic() < deadline:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError('Операция отменена')
                 self.pages.clear()
                 self.bass = None
                 try:
-                    for command in (0x11, 0x31, 0x41, 0x61):
+                    for command in _READ_COMMANDS:
                         self._query(command, timeout=min(3, deadline - time.monotonic()))
                     state = self.snapshot()
                     if state['product_id'] != '1f61':
@@ -147,9 +166,35 @@ class PartyBox:
                 return
         raise TimeoutError(f'Нет ответа на команду {command:02x}')
 
-    def refresh(self):
-        for command in (0x11, 0x31, 0x41, 0x61):
-            self._query(command)
+    def _query_all(self, deadline: float, per_attempt_timeout: float = 3.5, cancel_event=None):
+        """Прочитать все страницы состояния, повторяя только безопасные запросы чтения."""
+        completed: set[int] = set()
+        last_timeout: TimeoutError | None = None
+        while len(completed) < len(_READ_COMMANDS):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError('Операция отменена')
+            if deadline - time.monotonic() <= 0:
+                raise last_timeout or TimeoutError('Истекло время ожидания уведомления JBL')
+            for command in _READ_COMMANDS:
+                if command in completed:
+                    continue
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError('Операция отменена')
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise last_timeout or TimeoutError('Истекло время ожидания уведомления JBL')
+                try:
+                    self._query(command, timeout=min(per_attempt_timeout, remaining))
+                    completed.add(command)
+                except TimeoutError as exc:
+                    last_timeout = exc
+                    pause = min(0.4, deadline - time.monotonic())
+                    if pause > 0:
+                        self._collect(pause)
+                    break
+
+    def refresh(self, timeout: float = 10.0):
+        self._query_all(time.monotonic() + max(float(timeout), 3.0))
         return self.snapshot()
 
     def snapshot(self):
