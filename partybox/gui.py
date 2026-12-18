@@ -268,6 +268,13 @@ class PartyBoxWindow(Adw.ApplicationWindow):
                     elif method in ('audio_status', 'route_audio'):
                         from .audio import get_audio_status, route_audio
                         result = (route_audio if method == 'route_audio' else get_audio_status)(args[0])
+                    elif method == 'refresh':
+                        if device is None:
+                            raise RuntimeError('Управление колонкой не подключено')
+                        try:
+                            result = device.refresh()
+                        except (ConnectionError, OSError):
+                            result = device.connect(cancel_event=self.stopping)
                     else:
                         if device is None:
                             raise RuntimeError('Управление колонкой не подключено')

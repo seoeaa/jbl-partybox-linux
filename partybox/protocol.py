@@ -1,6 +1,7 @@
 """Подтверждённые команды JBL PartyBox 710; без прошивки и команды выключения."""
 from __future__ import annotations
 
+import errno
 import time
 from collections import deque
 from .transport import ATTTransport
@@ -8,6 +9,16 @@ from .transport import ATTTransport
 PATTERNS = {0: 'Выключено', 1: 'Rock', 4: 'Flow', 5: 'Ripple', 6: 'Cross', 7: 'Flash'}
 ZONES = {0x38: 'Кольца динамиков', 0x39: 'Боковая подсветка', 0x40: 'Световые полосы'}
 _READ_COMMANDS = (0x11, 0x31, 0x41, 0x61)
+_TRANSIENT_BT_ERRNOS = {
+    errno.EAGAIN,
+    errno.EBUSY,
+    errno.ECONNREFUSED,
+    errno.ECONNRESET,
+    errno.EHOSTDOWN,
+    errno.EHOSTUNREACH,
+    errno.ENOTCONN,
+    errno.ETIMEDOUT,
+}
 
 
 class ProtocolError(RuntimeError):
@@ -42,10 +53,42 @@ class PartyBox:
         self._buffer = bytearray()
         self._frames = deque()
 
+    def _sleep_cancelable(self, seconds: float, cancel_event=None) -> None:
+        if seconds <= 0:
+            return
+        if cancel_event is not None:
+            if cancel_event.wait(seconds):
+                raise InterruptedError('Операция отменена')
+        else:
+            time.sleep(seconds)
+
+    def _open_transport(self, deadline: float, cancel_event=None) -> None:
+        """Открыть ATT-сокет с повторами при временных ошибках Bluetooth."""
+        last_exc: Exception | None = None
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError('Операция отменена')
+            if deadline - time.monotonic() <= 0:
+                raise last_exc or TimeoutError('Истекло время подключения к ATT')
+            try:
+                self.close()
+                self.transport.connect()
+                return
+            except (TimeoutError, ConnectionError) as exc:
+                last_exc = exc
+            except OSError as exc:
+                if exc.errno not in _TRANSIENT_BT_ERRNOS:
+                    raise
+                last_exc = exc
+            remaining = deadline - time.monotonic()
+            if remaining <= 1.0:
+                raise last_exc
+            self._sleep_cancelable(min(0.8, remaining - 0.5), cancel_event=cancel_event)
+
     def connect(self, timeout: float = 15.0, cancel_event=None):
         try:
-            self.transport.connect()
             deadline = time.monotonic() + max(float(timeout), 3.0)
+            self._open_transport(deadline, cancel_event=cancel_event)
             # Начальные уведомления одновременно прогревают control-канал.
             self._collect(min(1.8, max(0.0, deadline - time.monotonic())))
             reconnected = False
@@ -60,9 +103,8 @@ class PartyBox:
                         raise
                     # При завершении пробуждения/подключения колонка может разово закрыть ATT-сокет.
                     reconnected = True
-                    self.close()
-                    time.sleep(0.5)
-                    self.transport.connect()
+                    self._sleep_cancelable(0.5, cancel_event=cancel_event)
+                    self._open_transport(deadline, cancel_event=cancel_event)
                     self._collect(min(1.0, max(0.0, deadline - time.monotonic())))
             if self.pages.get(0x12, {}).get(0x31) != b'\x1f\x61':
                 raise ProtocolError('Устройство не подтвердило модель PartyBox 710 (1F61)')
@@ -71,32 +113,32 @@ class PartyBox:
             raise
         return self.snapshot()
 
-    def wake(self, cancel_event=None):
-        """Экспериментальное BLE-пробуждение710; без неподтверждённых power-команд."""
+    def wake(self, timeout: float = 18.0, cancel_event=None):
+        """Экспериментальное BLE-пробуждение 710; без неподтверждённых power-команд."""
         try:
             # Как в официальном клиенте для 710: новый BLE-сеанс, затем чтение.
             # Закрываем только собственный FD, не BlueZ и не аудиопрофиль.
-            self.close()
-            self.transport.connect()
-            self._collect(1.8)
-            deadline = time.monotonic() + 12
+            deadline = time.monotonic() + max(float(timeout), 6.0)
             while time.monotonic() < deadline:
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError('Операция отменена')
-                self.pages.clear()
-                self.bass = None
                 try:
-                    for command in _READ_COMMANDS:
-                        self._query(command, timeout=min(3, deadline - time.monotonic()))
+                    self._open_transport(deadline, cancel_event=cancel_event)
+                    self._collect(min(1.8, max(0.0, deadline - time.monotonic())))
+                    self._query_all(deadline, per_attempt_timeout=3.5, cancel_event=cancel_event)
                     state = self.snapshot()
                     if state['product_id'] != '1f61':
                         raise ProtocolError('Устройство не подтвердило модель PartyBox 710 (1F61)')
                     if state['volume'] is not None and 0 <= state['volume'] <= 32:
                         return state
-                except TimeoutError:
-                    pass  # До загрузки MCU повторяются только запросы чтения.
-                if time.monotonic() < deadline:
-                    self._collect(min(.25, deadline - time.monotonic()))
+                except (TimeoutError, ConnectionError):
+                    pass  # До загрузки MCU повторяются только подключение и запросы чтения.
+                except OSError as exc:
+                    if exc.errno not in _TRANSIENT_BT_ERRNOS:
+                        raise
+                remaining = deadline - time.monotonic()
+                if remaining > 0.5:
+                    self._sleep_cancelable(min(0.6, remaining), cancel_event=cancel_event)
             raise ProtocolError('Колонка не подтвердила готовность. Проверь питание, Bluetooth ПК и отключи Bluetooth телефона, если он удерживает BLE-канал')
         except BaseException:
             self.close()
@@ -188,6 +230,8 @@ class PartyBox:
                     completed.add(command)
                 except TimeoutError as exc:
                     last_timeout = exc
+                    # Сбрасываем возможный неполный обрывок кадра перед повтором чтения.
+                    self._buffer.clear()
                     pause = min(0.4, deadline - time.monotonic())
                     if pause > 0:
                         self._collect(pause)

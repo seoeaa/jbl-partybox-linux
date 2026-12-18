@@ -70,7 +70,7 @@ def route_audio(address: str) -> dict:
         _run('busctl', '--timeout=12', 'call', 'org.bluez', path, 'org.bluez.Device1',
              'ConnectProfile', 's', '0000110b-0000-1000-8000-00805f9b34fb', timeout=14)
     # Новый выход может публиковаться PipeWire немного позже D-Bus ответа.
-    deadline = time.monotonic() + 4
+    deadline = time.monotonic() + 8
     candidates = _sinks(address)
     while not candidates and time.monotonic() < deadline:
         time.sleep(.2)

@@ -106,6 +106,7 @@ class ATTTransport:
                     raise OSError(so_error, f"connect L2CAP: {errno.errorcode.get(so_error, so_error)}")
 
             sock.settimeout(_ATT_RX_TIMEOUT)
+            self._exchange_mtu()
             self._discover()
         except BaseException:
             self.close()
@@ -154,7 +155,7 @@ class ATTTransport:
                 raise TimeoutError("Истекло время ожидания уведомления JBL")
             try:
                 sock.settimeout(remaining)
-                packet = sock.recv(self.mtu)
+                packet = sock.recv(max(self.mtu, _ATT_MAX_MTU))
             except socket.timeout as exc:
                 raise TimeoutError("Истекло время ожидания уведомления JBL") from exc
             if not packet:
@@ -177,7 +178,7 @@ class ATTTransport:
                 raise TimeoutError("Истекло время ожидания ATT-ответа")
             sock.settimeout(remaining)
             try:
-                packet = sock.recv(self.mtu)
+                packet = sock.recv(max(self.mtu, _ATT_MAX_MTU))
             except socket.timeout as exc:
                 raise TimeoutError("Истекло время ожидания ATT-ответа") from exc
             if not packet:
@@ -228,6 +229,18 @@ class ATTTransport:
         if len(value) == 16:
             return uuid.UUID(bytes=value[::-1])
         raise ValueError(f"Недопустимая длина UUID: {len(value)}")
+
+    def _exchange_mtu(self) -> None:
+        """Явно согласовать ATT MTU, не полагаясь на инициативу колонки."""
+        try:
+            response = self._request(b"\x02" + struct.pack("<H", _ATT_MAX_MTU), 0x03)
+        except (ATTError, TimeoutError):
+            return
+        if len(response) != 3:
+            raise ValueError("Некорректный ATT Exchange MTU Response")
+        server_mtu = struct.unpack_from("<H", response, 1)[0]
+        if server_mtu >= _ATT_DEFAULT_MTU:
+            self.mtu = min(_ATT_MAX_MTU, server_mtu)
 
     def _discover(self) -> None:
         start, end = 1, 0xFFFF
